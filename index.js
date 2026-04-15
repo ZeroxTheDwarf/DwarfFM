@@ -18,6 +18,7 @@ import { Client, GatewayIntentBits, Events } from "discord.js";
 import { Player } from "discord-player";
 import { DefaultExtractors } from "@discord-player/extractor";
 import { YoutubeExtractor } from "discord-player-youtubei";
+import { playVoiceLine } from "./voicelines.js";
 
 // -----------------------------------------------------------------------------
 // ENVIRONMENT VARIABLES
@@ -108,6 +109,18 @@ await player.extractors.loadMulti(DefaultExtractors, {
   bridgeProvider: "auto",
 });
 await player.extractors.register(YoutubeExtractor, {});
+
+// -----------------------------------------------------------------------------
+// VOICE LINE CONFIGURATION
+// -----------------------------------------------------------------------------
+// Tracks which guilds have heard a "join" voice line this session, so we only
+// play it once per connection (first track = join, subsequent = between).
+//
+// BETWEEN_SONG_VOICE_LINE_CHANCE controls how often a voice line plays between
+// songs. 0.5 = 50% of the time. Set to 1 for every song, 0 to disable.
+// -----------------------------------------------------------------------------
+const guildSessions = new Set();
+const BETWEEN_SONG_VOICE_LINE_CHANCE = 0.5;
 
 // -----------------------------------------------------------------------------
 // BOT EVENTS
@@ -251,13 +264,20 @@ async function handleSkip(message) {
 async function handleStop(message) {
   const queue = player.nodes.get(message.guild.id);
 
-  if (!queue || !queue.isPlaying()) {
+  if (!queue) {
     return message.reply("Nothing is playing right now.");
   }
 
-  // delete() stops playback, clears the queue, and disconnects the bot
-  queue.delete();
+  guildSessions.delete(message.guild.id);
+  queue.node.pause();
   message.reply(`⏹️ Stopped and cleared the Mine Shaft.`);
+
+  // Play a farewell voice line before disconnecting
+  await playVoiceLine(queue, "leave");
+
+  // Queue may have been cleaned up while the voice line played
+  const currentQueue = player.nodes.get(message.guild.id);
+  if (currentQueue) currentQueue.delete();
 }
 
 // -----------------------------------------------------------------------------
@@ -343,14 +363,50 @@ async function handleHelp(message) {
 // a track starting, the queue ending, or an error during playback.
 // -----------------------------------------------------------------------------
 
-// Fires when a track begins playing
-player.events.on("playerStart", (queue, track) => {
-  queue.metadata.channel.send(`⚒️ The miners have struck gold! Now forging: **${track.title}** by ${track.author}`);
+// Fires when a track begins playing.
+// We pause playback, play a Dwarven voice line, then resume before the
+// music starts — giving the bot its signature personality.
+player.events.on("playerStart", async (queue, track) => {
+  const guildId = queue.guild.id;
+
+  // First track of a session → play a "join" voice line.
+  // Subsequent tracks → play a "between" voice line (random chance).
+  const isFirstTrack = !guildSessions.has(guildId);
+  let category = null;
+
+  if (isFirstTrack) {
+    guildSessions.add(guildId);
+    category = "join";
+  } else if (Math.random() < BETWEEN_SONG_VOICE_LINE_CHANCE) {
+    category = "between";
+  }
+
+  console.log(`[playerStart] Guild: ${guildId} | First track: ${isFirstTrack} | Category: ${category}`);
+
+  if (category) {
+    queue.node.pause();
+    const played = await playVoiceLine(queue, category);
+    console.log(`[playerStart] Voice line played: ${played}`);
+
+    // Guard: queue may have been stopped while the voice line played
+    const currentQueue = player.nodes.get(guildId);
+    if (currentQueue) currentQueue.node.resume();
+  }
+
+  queue.metadata.channel.send(
+    `⚒️ Now forging: **${track.title}** by ${track.author}`
+  );
 });
 
-// Fires when the queue runs out of tracks
-player.events.on("emptyQueue", (queue) => {
-  queue.metadata.channel.send("🪨 The Mine Shaft is empty. The forge has gone cold. Load it up with `!play`!");
+// Fires when the queue runs out of tracks.
+// The bot is still connected (leaveOnEndCooldown keeps it around), so we
+// have time to play a farewell voice line before it auto-disconnects.
+player.events.on("emptyQueue", async (queue) => {
+  guildSessions.delete(queue.guild.id);
+  queue.metadata.channel.send(
+    "🪨 The Mine Shaft is empty. The forge has gone cold. Load it up with `!play`!"
+  );
+  await playVoiceLine(queue, "leave");
 });
 
 // Fires when the audio player itself hits an error mid-stream
@@ -362,6 +418,11 @@ player.events.on("playerError", (queue, error) => {
 // Fires on general queue/extractor errors
 player.events.on("error", (queue, error) => {
   console.error("General error:", error);
+});
+
+// Fires when the bot disconnects from a voice channel (kicked, moved, etc.)
+player.events.on("disconnect", (queue) => {
+  guildSessions.delete(queue.guild.id);
 });
 
 // -----------------------------------------------------------------------------
